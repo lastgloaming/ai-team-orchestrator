@@ -7,13 +7,13 @@ reports delivery as blocked and execution as unverified.
 """
 from __future__ import annotations
 
-import fcntl
 import hashlib
 import json
 import os
 import stat
 
 from . import control_ingest
+from .platform_io import acquire_lock, open_lock_file, open_readonly_nofollow, release_lock
 
 VIEW_VERSION = "p8-intake-view-1"
 
@@ -49,7 +49,7 @@ def _read_records(directory):
         active = n == nums[-1]
         if not active and info.st_mode & 0o222:
             return None, f"sealed tier {n} still writable; intake recovery required"
-        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        fd = open_readonly_nofollow(path)
         try:
             with os.fdopen(fd, "rb") as fh:
                 raw = fh.read()
@@ -97,14 +97,14 @@ def read_intake_ledger(directory, *, repo, pr):
         if os.path.lexists(lock_path):
             if not stat.S_ISREG(os.lstat(lock_path).st_mode):
                 return _unconfirmed(repo, pr, "intake lock is not a regular file")
-            lock_fd = os.open(lock_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
-            fcntl.flock(lock_fd, fcntl.LOCK_SH)
+            lock_fd = open_lock_file(lock_path, readonly=True)
+            acquire_lock(lock_fd, shared=True)
         records, why = _read_records(directory)
     except OSError as exc:
         return _unconfirmed(repo, pr, f"intake ledger unreadable: {exc.__class__.__name__}")
     finally:
         if lock_fd is not None:
-            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            release_lock(lock_fd)
             os.close(lock_fd)
     if why:
         return _unconfirmed(repo, pr, why)

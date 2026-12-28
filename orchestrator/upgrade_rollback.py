@@ -18,6 +18,7 @@ import shutil
 import stat
 
 from .delivery import AppendLog, atomic_write, canonical
+from .platform_io import atomic_replace, fsync_dir, normalize_relpath
 
 VERSION_FILE = "VERSION"
 MANIFEST = "snapshot_manifest.json"
@@ -55,11 +56,7 @@ def _sha256_file(path):
 
 
 def _fsync_dir(path):
-    fd = os.open(path, os.O_RDONLY)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
+    fsync_dir(path)
 
 
 def _remove_entry(path):
@@ -124,7 +121,7 @@ class StateManager:
                 path = os.path.join(base, name)
                 if not stat.S_ISREG(os.lstat(path).st_mode):
                     raise UpgradeError("state contains a non-regular file")
-                found.append(os.path.relpath(path, root))
+                found.append(normalize_relpath(os.path.relpath(path, root)))
         return found
 
     def _dirs(self, root):
@@ -136,7 +133,7 @@ class StateManager:
                 path = os.path.join(base, name)
                 if os.path.islink(path):
                     raise UpgradeError("state contains a symlink directory")
-                found.append(os.path.relpath(path, root))
+                found.append(normalize_relpath(os.path.relpath(path, root)))
         return sorted(found)
 
     def inventory(self, root=None):
@@ -173,7 +170,7 @@ class StateManager:
         manifest = {"snapshot_id": snapshot_id, "version": self.version(), "files": entries, "dirs": dirs}
         manifest["manifest_sha256"] = hashlib.sha256(canonical(manifest)).hexdigest()
         atomic_write(os.path.join(staging, MANIFEST), canonical(manifest))
-        os.replace(staging, target)
+        atomic_replace(staging, target)
         _fsync_dir(self.snapshots)
         self.audit_log.append("AUDIT", {"event": "SNAPSHOT", "snapshot_id": snapshot_id,
                                         "version": manifest["version"], "files": len(entries)})
@@ -288,7 +285,7 @@ class StateManager:
         self._crash("after_clear")
         staged_names = sorted(os.listdir(self.staging_dir))
         for index, name in enumerate(staged_names):
-            os.replace(os.path.join(self.staging_dir, name), os.path.join(self.state, name))
+            atomic_replace(os.path.join(self.staging_dir, name), os.path.join(self.state, name))
             if index == 0:
                 self._crash("during_switch")
         _fsync_dir(self.state)

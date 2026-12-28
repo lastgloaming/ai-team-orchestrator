@@ -7,12 +7,12 @@ Read-only inspection and reconciliation remain allowed while halted.
 """
 from __future__ import annotations
 
-import fcntl
 import json
 import os
 import tempfile
 
 from .delivery import atomic_write, canonical
+from .platform_io import acquire_lock, open_lock_file, release_lock
 
 HALT_FILENAME = ".orchestrator_halt.json"
 HALT_ENV = "ORCHESTRATOR_HALT_FILE"
@@ -57,9 +57,9 @@ def read_halt_state(path):
     """Read a persisted halt state file under a shared file lock."""
     lock_path = _lock_for(path)
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+    fd = open_lock_file(lock_path)
     try:
-        fcntl.flock(fd, fcntl.LOCK_SH)
+        acquire_lock(fd, shared=True)
         if not os.path.isfile(path):
             return None
         with open(path, "rb") as fh:
@@ -68,7 +68,7 @@ def read_halt_state(path):
             raise ValueError("halt state corrupt")
         return state
     finally:
-        fcntl.flock(fd, fcntl.LOCK_UN)
+        release_lock(fd)
         os.close(fd)
 
 
@@ -79,12 +79,12 @@ def write_halt_state(path, state):
     abs_path = os.path.abspath(path)
     os.makedirs(os.path.dirname(abs_path), exist_ok=True)
     lock_path = _lock_for(abs_path)
-    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+    fd = open_lock_file(lock_path)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        acquire_lock(fd, shared=False)
         atomic_write(abs_path, canonical(state))
     finally:
-        fcntl.flock(fd, fcntl.LOCK_UN)
+        release_lock(fd)
         os.close(fd)
 
 

@@ -5,12 +5,13 @@ Recovery checks only page one against a trusted checkpoint and leaves it in plac
 """
 from __future__ import annotations
 
-import fcntl
 import hashlib
 import json
 import os
 import re
 from dataclasses import dataclass
+
+from .platform_io import acquire_lock, atomic_replace, fsync_dir, open_lock_file, release_lock
 
 API = "https://api.github.com"
 REPOSITORY = re.compile(r"[A-Za-z0-9-]+/[A-Za-z0-9_.-]+")
@@ -108,12 +109,12 @@ class TieredLog:
 
     # --- locking / layout
     def _lock(self):
-        fd = os.open(os.path.join(self.dir, ".lock"), os.O_RDWR | os.O_CREAT, 0o600)
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        fd = open_lock_file(os.path.join(self.dir, ".lock"))
+        acquire_lock(fd, shared=False)
         return fd
 
     def _unlock(self, fd):
-        fcntl.flock(fd, fcntl.LOCK_UN)
+        release_lock(fd)
         os.close(fd)
 
     def _cap(self, n):
@@ -142,11 +143,7 @@ class TieredLog:
             fd = os.open(self._path(1), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
             os.fsync(fd)
             os.close(fd)
-            dfd = os.open(self.dir, os.O_RDONLY)          # make the new tier's directory entry durable
-            try:
-                os.fsync(dfd)
-            finally:
-                os.close(dfd)
+            fsync_dir(self.dir)
             nums = [1]
         records, last_seq, prev_bytes = [], 0, None
         tiers = []
@@ -277,10 +274,8 @@ class TieredLog:
         finally:
             os.close(tfd)
         self._crash("rotate_before_rename")
-        os.rename(tmp, self._path(n + 1))
-        dfd = os.open(self.dir, os.O_RDONLY)
-        os.fsync(dfd)
-        os.close(dfd)
+        atomic_replace(tmp, self._path(n + 1))
+        fsync_dir(self.dir)
         self._crash("rotate_before_seal")
         os.chmod(self._path(n), 0o444)
         return last_seq + 1

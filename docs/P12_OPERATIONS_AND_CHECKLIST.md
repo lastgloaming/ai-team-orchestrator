@@ -1,52 +1,42 @@
-# P12 operations and authorization checklist
+# P12 Operations and Release Checklist
 
-This document covers offline installation, verification, upgrade, rollback, control panel
-inspection, halt and recovery, and quarantine handling. Everything described as tested
-here uses synthetic data and simulated transports.
+All commands and workflows in this document are offline and synthetic.
+They do not enable any live transport, publication or billing switch.
 
-Simulation passing is not production acceptance. 模拟通过不可报上线。
+## Offline packaging check
 
-## Offline install and verification
+Run from the repository root:
 
 ```bash
-python3.12 -B -W error -m unittest discover -s tests -v
-python3.12 -B -W error -m py_compile orchestrator/*.py tests/*.py
-bash scripts/check_v1_install.sh
 bash scripts/check_p12_package.sh
 ```
 
-`scripts/check_p12_package.sh` builds a wheel without network access, checks that the
-wheel contains the platform, intake, delivery, adapter, control panel and upgrade
-modules, installs the wheel into a fresh virtual environment, imports every module,
-confirms the live switches are not enabled, and runs a small offline self-check.
-Set `PYTHON` if the interpreter is not `python3`. The build needs `setuptools>=68`.
+The script builds a wheel without network access, installs it in a temporary virtual
+environment, checks the package entry points, runs the P12 soak and fault-injection
+suite, and verifies that the version and live-switch defaults remain unchanged.
 
-The package configuration in `pyproject.toml` includes every module under
-`orchestrator`, so later modules are packaged without a separate list.
+## Upgrade procedure
 
-## Upgrade and rollback procedure
+1. Run the pre-upgrade check and record a snapshot:
+   `StateManager(state_dir, snapshot_dir, audit_dir).snapshot(label)`.
+2. Confirm `verify_snapshot(label)` returns `ok=True`.
+3. Apply the schema or state upgrade using `upgrade(target_version, migrate)`.
+4. Confirm `schema_version()` matches the target version and the audit log verifies.
 
-State managed by `orchestrator/upgrade_rollback.py` carries a `VERSION` marker.
-Snapshots are stored under `snapshots/<id>/` with `snapshot_manifest.json`, which records
-each file's relative path, byte size and SHA-256, plus a digest of the manifest itself.
-The upgrade audit log is append-only and is not part of the snapshot, so a rollback does
-not erase audit history.
+If the migration raises an error, `upgrade` restores the pre-upgrade snapshot
+automatically and writes an `UPGRADE_FAILED_ROLLED_BACK` audit record.
 
-Upgrade:
+## Rollback procedure
 
-1. Call `upgrade(target_version, steps)`. The target must be greater than the current version.
-2. A snapshot is taken before any migration step.
-3. Migration steps run in order, then the version marker is updated.
-4. If any step raises, the snapshot is verified and restored, and every restored file is
-   checked against the manifest. The result status is `ROLLED_BACK`.
-
-Manual rollback:
-
-1. Call `rollback(snapshot_id, operator=..., reason=...)`.
-2. The snapshot manifest and every snapshot file are verified first.
+1. Call `StateManager.rollback(label)` (or pass `verify_first=True`, which is the default).
+2. The snapshot manifest (including file hashes and directory layout) and every snapshot
+   file are verified first.
 3. If the snapshot is missing or tampered with, the rollback is refused, a
    `ROLLBACK_REFUSED` audit record is written, and current state is left unchanged.
-4. Otherwise files are restored and verified one by one, and a `ROLLBACK` audit record is written.
+4. Otherwise the target state is staged and verified in an isolated staging directory
+   before switching, with a restore journal (`.restore_journal.json`) enabling
+   automatic recovery if an interruption occurs mid-switch, and a `ROLLBACK` audit
+   record is written.
 
 ## Control panel inspection
 
@@ -56,9 +46,15 @@ Manual rollback:
 
 ## Emergency halt and recovery
 
-1. An authorized operator calls `halt(operator=..., reason=...)`. The halted state survives restart.
-2. While halted, calls routed through `guard_dispatch`, `guarded_send` and `guarded_sync`
-   are refused. Existing dispatch paths that do not use these guards are not automatically blocked.
+1. An authorized operator calls `halt(operator=..., reason=...)`. The halted state is
+   persisted atomically with cross-platform file locking to both the panel state and the
+   shared control-domain halt state (`.orchestrator_halt.json`), surviving restarts and
+   cross-process boundaries.
+2. While halted, all outbound entry points in the control domain refuse new sends and
+   record audit entries: `ControlPanel` guards, direct `DeliveryEngine.send` / `retry`,
+   `SimulatedEndpointAdapter.sync`, queue claim/renew/final_claim/stage_rc1, CLI
+   dispatch, bridge, and `IntegrationAdapter.dispatch_mock`. Read-only inspection and
+   `reconcile` remain permitted.
 3. Recovery calls `resume(operator=..., reason=...)`. The precheck runs a recovery scan,
    lists deliveries that need reconciliation, and lists quarantined conflicts.
 4. Resume stays halted while any delivery needs reconciliation. Reconcile those first.
@@ -72,6 +68,29 @@ Manual rollback:
 - Treat integrity failures as requiring inspection of the stored object before any retry.
 - An `UNKNOWN_OUTCOME` delivery must be reconciled before any retry.
 
+## Windows Python 3.12 verification
+
+File locking and atomic persistence are abstracted in `orchestrator/platform_io.py`:
+- POSIX uses `fcntl.flock` and directory `fsync`.
+- Windows (`os.name == "nt"`) uses `msvcrt.locking` for real cross-process locking
+  (never disabled or degraded to a no-op), retries `os.replace` on transient sharing
+  or read-only errors, and skips unsupported directory fd `fsync` while preserving file
+  `fsync`.
+
+To run the reproducible verification suite on a native Windows host with Python 3.12:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\verify_windows_py312.ps1
+```
+
+The script covers:
+1. Checking `os.name == "nt"`, Python 3.12, and the `msvcrt` lock backend.
+2. `py_compile` and full `unittest discover -s tests` under `-B -W error`.
+3. Offline wheel build, fresh virtual environment install, and `orchestrator-v1` CLI check.
+4. Cross-process concurrent `msvcrt.locking` verification.
+5. Persistent global halt + restart + direct `DeliveryEngine.send` block verification.
+6. `StateManager` snapshot and file/directory swap rollback verification.
+
 ## Pending authorization: live checks and production acceptance
 
 The following are not done and each needs separate authorization from the author before
@@ -79,10 +98,10 @@ any live attempt:
 
 | Item | Status |
 |---|---|
+| Native Windows Python 3.12 host run (`scripts/verify_windows_py312.ps1`) | Not run; no authorized Windows host available (Linux contract tests only) |
 | Real GitHub API comment reads | Not authorized, not run |
 | Real GitHub webhook or event delivery | Not authorized, not run |
 | Real network synchronization across machines | Not authorized, not run |
-| CI run on Python 3.12 | Not run; local checks used Python 3.13 |
 | Web hosting or authentication deployment of the control panel | Not authorized, not run |
 | Any real outbound send, publication or billing switch | Closed; enabling needs separate authorization |
 | Production persistence and long-duration operation on real infrastructure | Not run |

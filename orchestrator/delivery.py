@@ -9,12 +9,13 @@ and has answered NOT_FOUND for the same idempotency key.
 """
 from __future__ import annotations
 
-import fcntl
 import hashlib
 import json
 import os
 import re
 import stat
+
+from .platform_io import acquire_lock, atomic_replace, fsync_dir, open_lock_file, open_readonly_nofollow, release_lock
 
 STATES = ("STAGED", "SENDING", "UNKNOWN_OUTCOME", "RECONCILING", "ACKED",
           "RESULT_RECEIVED", "FAILED", "DEAD_LETTER")
@@ -69,11 +70,7 @@ def _name(value):
 
 
 def _fsync_dir(path):
-    fd = os.open(path, os.O_RDONLY)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
+    fsync_dir(path)
 
 
 def _write_all(fd, data):
@@ -95,7 +92,7 @@ def atomic_write(path, data):
         os.fsync(fd)
     finally:
         os.close(fd)
-    os.replace(tmp, path)
+    atomic_replace(tmp, path)
     _fsync_dir(directory)
 
 
@@ -178,7 +175,7 @@ class ContentStore:
     def get(self, digest):
         path = self._path(digest)
         try:
-            fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+            fd = open_readonly_nofollow(path)
         except FileNotFoundError:
             raise IntegrityError("content missing") from None
         try:
@@ -278,12 +275,12 @@ class DeliveryEngine:
 
     # --- locking and crash hook
     def _lock(self):
-        fd = os.open(os.path.join(self.dir, ".lock"), os.O_RDWR | os.O_CREAT, 0o600)
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        fd = open_lock_file(os.path.join(self.dir, ".lock"))
+        acquire_lock(fd, shared=False)
         return fd
 
     def _unlock(self, fd):
-        fcntl.flock(fd, fcntl.LOCK_UN)
+        release_lock(fd)
         os.close(fd)
 
     def _crash(self, point):
