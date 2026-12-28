@@ -270,12 +270,20 @@ class StateManager:
         _fsync_dir(self.staging_dir)
 
     def _restore(self, manifest, *, context=None):
-        self._stage_snapshot(manifest)
-        self._crash("after_stage")
         journal = {"snapshot_id": manifest["snapshot_id"],
                    "manifest_sha256": manifest["manifest_sha256"],
-                   "context": context or {}}
+                   "context": context or {},
+                   "phase": "staging"}
         atomic_write(self.journal_path, canonical(journal))
+        _fsync_dir(self.state)
+        self._stage_snapshot(manifest)
+        journal["phase"] = "staged"
+        atomic_write(self.journal_path, canonical(journal))
+        _fsync_dir(self.state)
+        self._crash("after_stage")
+        journal["phase"] = "switching"
+        atomic_write(self.journal_path, canonical(journal))
+        _fsync_dir(self.state)
         self._crash("after_journal")
         for name in sorted(os.listdir(self.state)):
             if name in EXCLUDED_DIRS or name in EXCLUDED_FILES:

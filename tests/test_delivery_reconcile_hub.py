@@ -231,5 +231,177 @@ class SimulatedHubReplayTests(unittest.TestCase):
         self.assertEqual(hub.reconcile("k-absent"), {"status": "NOT_FOUND", "idempotency_key": "k-absent"})
 
 
+
+    def test_not_found_with_conflict_or_ack_does_not_unlock_retry(self):
+        for idx, bad_answer in enumerate([
+            {"status": "NOT_FOUND", "idempotency_key": "k-1", "conflict": "HASH_MISMATCH"},
+            {"status": "NOT_FOUND", "idempotency_key": "k-1", "conflicts": ["REV_CONFLICT"]},
+            {"status": "NOT_FOUND", "idempotency_key": "k-1", "received": True},
+            {"status": "NOT_FOUND", "idempotency_key": "k-1", "remote_id": "rem-1"},
+            {"status": "NOT_FOUND", "idempotency_key": "k-1", "result": {"status": "ACKED"}},
+            {
+                "status": "NOT_FOUND", "idempotency_key": "k-1",
+                "ack": {"kind": "ACK", "status": "ACKED", "delivery_id": "d-1",
+                        "idempotency_key": "k-1", "recipient": "t", "scope": "c"},
+            },
+        ]):
+            with self.subTest(idx=idx, bad_answer=bad_answer):
+                with tempfile.TemporaryDirectory() as sub:
+                    eng = D.DeliveryEngine(sub, {"s": {"roles": ["r"], "recipients": ["t"], "scopes": ["c"], "actions": ["stage", "send", "retry", "reconcile"]}}, max_attempts=3)
+                    eng.stage(delivery_id="d-1", idempotency_key="k-1", sender="s", recipient="t",
+                              role="r", scope="c", text="hello")
+                    cur = eng.record("d-1")
+                    ans = dict(bad_answer)
+                    if "ack" in ans:
+                        ans["ack"] = dict(ans["ack"], payload_hash=cur["payload_hash"])
+                    tx = Mock()
+                    tx.send.side_effect = TimeoutError("timeout")
+                    self.assertEqual(eng.send("d-1", tx, actor="s")["state"], "UNKNOWN_OUTCOME")
+                    rx = Mock()
+                    rx.reconcile.return_value = ans
+                    res = eng.reconcile("d-1", rx, actor="s")
+                    self.assertEqual(res["state"], "UNKNOWN_OUTCOME")
+                    with self.assertRaises(D.BlindRetryRejected):
+                        eng.retry("d-1", tx, actor="s")
+
+    def test_stale_or_replayed_not_found_cannot_unlock_third_send_while_fresh_not_found_works(self):
+        with tempfile.TemporaryDirectory() as sub:
+            eng = D.DeliveryEngine(sub, {"s": {"roles": ["r"], "recipients": ["t"], "scopes": ["c"], "actions": ["stage", "send", "retry", "reconcile"]}}, max_attempts=3)
+            eng.stage(delivery_id="d-1", idempotency_key="k-1", sender="s", recipient="t",
+                      role="r", scope="c", text="hello")
+            cur = eng.record("d-1")
+            timeout_tx = Mock()
+            timeout_tx.send.side_effect = TimeoutError("timeout")
+
+            # Attempt 1 -> timeout -> clean round-1 NOT_FOUND unlocks Attempt 2
+            self.assertEqual(eng.send("d-1", timeout_tx, actor="s")["state"], "UNKNOWN_OUTCOME")
+            nf_round1 = {
+                "status": "NOT_FOUND", "idempotency_key": "k-1",
+                "delivery_id": "d-1", "payload_hash": cur["payload_hash"],
+                "attempt": 1, "receipt_id": "nf-r1",
+            }
+            rx = Mock()
+            rx.reconcile.return_value = nf_round1
+            self.assertEqual(eng.reconcile("d-1", rx, actor="s")["state"], "STAGED")
+
+            # Attempt 2 -> timeout
+            self.assertEqual(eng.retry("d-1", timeout_tx, actor="s")["state"], "UNKNOWN_OUTCOME")
+
+            # Replaying round-1 NOT_FOUND (same dict, wrong attempt, or reused receipt_id) must NOT unlock 3rd send
+            for stale in [
+                nf_round1,
+                {"status": "NOT_FOUND", "idempotency_key": "k-1", "attempt": 1, "receipt_id": "nf-r1-copy"},
+                {"status": "NOT_FOUND", "idempotency_key": "k-1", "attempt": 2, "receipt_id": "nf-r1"},
+            ]:
+                rx.reconcile.return_value = stale
+                self.assertEqual(eng.reconcile("d-1", rx, actor="s")["state"], "UNKNOWN_OUTCOME")
+                with self.assertRaises(D.BlindRetryRejected):
+                    eng.retry("d-1", timeout_tx, actor="s")
+
+            # Fresh round-2 NOT_FOUND with matching attempt and new receipt_id legitimately unlocks Attempt 3
+            rx.reconcile.return_value = {
+                "status": "NOT_FOUND", "idempotency_key": "k-1",
+                "delivery_id": "d-1", "payload_hash": cur["payload_hash"],
+                "attempt": 2, "receipt_id": "nf-r2",
+            }
+            self.assertEqual(eng.reconcile("d-1", rx, actor="s")["state"], "STAGED")
+            ok_tx = Mock()
+            ok_tx.send.side_effect = lambda env: {
+                "status": "ACKED",
+                "ack": {"kind": "ACK", "status": "ACKED", "delivery_id": env["delivery_id"],
+                        "idempotency_key": env["idempotency_key"], "payload_hash": env["payload_hash"],
+                        "recipient": env["recipient"], "scope": env["scope"]},
+            }
+            self.assertEqual(eng.retry("d-1", ok_tx, actor="s")["state"], "ACKED")
+
+    def test_acked_with_conflict_never_succeeds_across_sync_reconcile_and_record_ack(self):
+        rules_with_ack = {
+            "s": {"roles": ["r"], "recipients": ["t"], "scopes": ["c"],
+                  "actions": ["stage", "send", "retry", "reconcile"]},
+            "t": {"roles": ["r"], "recipients": ["s"], "scopes": ["c"],
+                  "actions": ["ack"]},
+        }
+        # 1) Sync send returning ACKED + outer conflict or inner ack.conflict
+        for mode in ("outer", "inner"):
+            with tempfile.TemporaryDirectory() as sub:
+                eng = D.DeliveryEngine(sub, rules_with_ack)
+                eng.stage(delivery_id="d-1", idempotency_key="k-1", sender="s", recipient="t",
+                          role="r", scope="c", text="hello")
+                tx = Mock()
+                def make_resp(env, m=mode):
+                    ack = {"kind": "ACK", "status": "ACKED", "delivery_id": env["delivery_id"],
+                           "idempotency_key": env["idempotency_key"], "payload_hash": env["payload_hash"],
+                           "recipient": env["recipient"], "scope": env["scope"]}
+                    if m == "inner":
+                        ack["conflict"] = "INNER_CONFLICT"
+                    resp = {"status": "ACKED", "ack": ack}
+                    if m == "outer":
+                        resp["conflict"] = "OUTER_CONFLICT"
+                    return resp
+                tx.send.side_effect = make_resp
+                res = eng.send("d-1", tx, actor="s")
+                self.assertEqual(res["state"], "UNKNOWN_OUTCOME")
+                self.assertEqual(eng.status("d-1"), "UNKNOWN_OUTCOME")
+
+        # 2) Reconcile returning ACKED/RECEIVED + outer conflict or inner ack.conflict
+        for outer_status in ("ACKED", "RECEIVED"):
+            with tempfile.TemporaryDirectory() as sub:
+                eng = D.DeliveryEngine(sub, rules_with_ack)
+                eng.stage(delivery_id="d-1", idempotency_key="k-1", sender="s", recipient="t",
+                          role="r", scope="c", text="hello")
+                cur = eng.record("d-1")
+                tx = Mock()
+                tx.send.side_effect = TimeoutError("timeout")
+                eng.send("d-1", tx, actor="s")
+                rx = Mock()
+                rx.reconcile.return_value = {
+                    "status": outer_status, "conflict": "REVISION_CONFLICT",
+                    "delivery_id": "d-1", "idempotency_key": "k-1", "payload_hash": cur["payload_hash"],
+                    "ack": {"kind": "ACK", "status": "ACKED", "delivery_id": "d-1",
+                            "idempotency_key": "k-1", "payload_hash": cur["payload_hash"],
+                            "recipient": "t", "scope": "c"},
+                }
+                res = eng.reconcile("d-1", rx, actor="s")
+                self.assertEqual(res["state"], "UNKNOWN_OUTCOME")
+
+        # 3) Async / replay record_ack carrying conflict
+        with tempfile.TemporaryDirectory() as sub:
+            eng = D.DeliveryEngine(sub, rules_with_ack)
+            eng.stage(delivery_id="d-1", idempotency_key="k-1", sender="s", recipient="t",
+                      role="r", scope="c", text="hello")
+            cur = eng.record("d-1")
+            tx = Mock()
+            tx.send.side_effect = TimeoutError("timeout")
+            eng.send("d-1", tx, actor="s")
+            bad_ack = {"kind": "ACK", "status": "ACKED", "conflict": "RECEIPT_CONFLICT",
+                       "delivery_id": "d-1", "idempotency_key": "k-1",
+                       "payload_hash": cur["payload_hash"], "recipient": "t", "scope": "c"}
+            with self.assertRaises(D.Conflict):
+                eng.record_ack("d-1", bad_ack, actor="t")
+            self.assertEqual(eng.status("d-1"), "UNKNOWN_OUTCOME")
+
+    def test_hub_conflict_five_replays_stay_rejected_and_valid_write_applies_once(self):
+        hub = A.SimulatedHub()
+        # Conflicting write (expected_revision=1 on missing resource) replayed 5 times -> always REJECTED, applied == 0
+        bad_env = self._env("d-bad", "k-bad", "tasks/x", expected_revision=1, payload=b"bad")
+        statuses = []
+        for _ in range(5):
+            resp = hub.send(bad_env)
+            statuses.append(resp["status"])
+        self.assertEqual(statuses, ["REJECTED"] * 5)
+        self.assertEqual(len(hub.applied), 0)
+        self.assertEqual(hub.snapshot("tasks/x")["revision"], 0)
+
+        # Valid write replayed 5 times -> always ACKED, applied ONLY once
+        good_env = self._env("d-good", "k-good", "tasks/x", expected_revision=0, payload=b"good")
+        ok_statuses = []
+        for _ in range(5):
+            resp = hub.send(good_env)
+            ok_statuses.append(resp["status"])
+        self.assertEqual(ok_statuses, ["ACKED"] * 5)
+        self.assertEqual(len(hub.applied), 1)
+        self.assertEqual(hub.snapshot("tasks/x")["revision"], 1)
+
+
 if __name__ == "__main__":
     unittest.main()

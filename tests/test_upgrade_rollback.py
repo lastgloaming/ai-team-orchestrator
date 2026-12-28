@@ -132,25 +132,17 @@ class StateManagerRollbackTests(unittest.TestCase):
                     with self.assertRaises(U.RestoreInterrupted):
                         crashing.upgrade(2, [fail_with_swap])
 
-                    if crash_point != "after_stage":
-                        inspect = U.StateManager(state, auto_recover=False)
-                        self.assertTrue(inspect.has_pending_restore())
-                        with self.assertRaises(U.UpgradeError):
-                            inspect.upgrade(3, [])
-                        rec = inspect.recover()
-                        self.assertEqual(rec["status"], "RECOVERED")
-                        self.assertEqual(rec["version"], 1)
-                        self.assertEqual(full_layout(state), before)
-                        self.assertFalse(inspect.has_pending_restore())
-                        self.assertIn("RESTORE_RECOVERED", [a["event"] for a in inspect.audit()])
-                    else:
-                        # Crashed before journal; state still has swapped dir, restart cleans staging
-                        # and manual rollback from the saved snapshot completes cleanly.
-                        restarted = U.StateManager(state)
-                        self.assertFalse(os.path.exists(restarted.staging_dir))
-                        rolled = restarted.rollback("pre-upgrade-1-to-2", operator="op", reason="finish")
-                        self.assertEqual(rolled["status"], "ROLLED_BACK")
-                        self.assertEqual(full_layout(state), before)
+                    inspect = U.StateManager(state, auto_recover=False)
+                    self.assertTrue(inspect.has_pending_restore())
+                    with self.assertRaises(U.UpgradeError):
+                        inspect.upgrade(3, [])
+                    rec = inspect.recover()
+                    self.assertEqual(rec["status"], "RECOVERED")
+                    self.assertEqual(rec["version"], 1)
+                    self.assertEqual(full_layout(state), before)
+                    self.assertFalse(inspect.has_pending_restore())
+                    self.assertFalse(os.path.exists(inspect.staging_dir))
+                    self.assertIn("RESTORE_RECOVERED", [a["event"] for a in inspect.audit()])
 
     def test_interrupted_manual_rollback_auto_recovers_on_new_instance(self):
         manager = self.seed()
@@ -206,6 +198,55 @@ class StateManagerRollbackTests(unittest.TestCase):
         refused = [a for a in manager.audit() if a["event"] == "ROLLBACK_REFUSED"]
         self.assertEqual(len(refused), 4)
         self.assertTrue(all(a["state_unchanged"] is True for a in refused))
+
+
+
+    def test_after_stage_interruption_auto_recovers_without_manual_rollback(self):
+        manager = self.seed()
+        before = full_layout(self.state)
+
+        def fail_with_corruption(s):
+            q = Path(s, "queue")
+            q.unlink()
+            q.mkdir()
+            (q / "half").write_bytes(b"corrupt")
+            raise RuntimeError("boom")
+
+        crashing = U.StateManager(self.state, crash_at="after_stage")
+        with self.assertRaises(U.RestoreInterrupted):
+            crashing.upgrade(2, [fail_with_corruption])
+
+        restarted = U.StateManager(self.state)
+        self.assertFalse(restarted.has_pending_restore())
+        self.assertFalse(os.path.exists(restarted.staging_dir))
+        self.assertEqual(restarted.version(), 1)
+        self.assertEqual(full_layout(self.state), before)
+        self.assertIn("RESTORE_RECOVERED", [a["event"] for a in restarted.audit()])
+
+    def test_repeated_interruption_during_recovery_converges_cleanly(self):
+        manager = self.seed()
+        before = full_layout(self.state)
+
+        def fail_with_swap(s):
+            q = Path(s, "queue")
+            q.unlink()
+            q.mkdir()
+            (q / "child").write_bytes(b"partial")
+            raise RuntimeError("upgrade boom")
+
+        with self.assertRaises(U.RestoreInterrupted):
+            U.StateManager(self.state, crash_at="after_stage").upgrade(2, [fail_with_swap])
+        with self.assertRaises(U.RestoreInterrupted):
+            U.StateManager(self.state, crash_at="after_clear")
+        with self.assertRaises(U.RestoreInterrupted):
+            U.StateManager(self.state, crash_at="during_switch")
+
+        recovered = U.StateManager(self.state)
+        self.assertFalse(recovered.has_pending_restore())
+        self.assertFalse(os.path.exists(recovered.staging_dir))
+        self.assertEqual(recovered.version(), 1)
+        self.assertEqual(full_layout(self.state), before)
+        self.assertIn("RESTORE_RECOVERED", [a["event"] for a in recovered.audit()])
 
 
 if __name__ == "__main__":
