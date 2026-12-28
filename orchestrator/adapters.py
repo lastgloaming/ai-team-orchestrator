@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from enum import Enum
 
 from .delivery import AppendLog, DeliveryEngine, Policy, atomic_write, canonical, sha256
+from .halt import is_halted
 
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}")
 SEGMENT = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
@@ -29,6 +30,10 @@ class AdapterError(Exception):
 
 class Denied(AdapterError):
     """Least-privilege check failed. Fail closed."""
+
+
+class AdapterHalted(AdapterError):
+    """Endpoint sync blocked because global halt is active."""
 
 
 class EndpointType(str, Enum):
@@ -168,7 +173,7 @@ class SimulatedHub:
 
 
 class SimulatedEndpointAdapter:
-    def __init__(self, directory, profile, hub, *, crash_at=None):
+    def __init__(self, directory, profile, hub, *, crash_at=None, halt_file=None):
         if not isinstance(profile, EndpointProfile):
             raise Denied("endpoint profile required")
         self.dir = directory
@@ -185,7 +190,8 @@ class SimulatedEndpointAdapter:
                                   "scopes": list(profile.scopes),
                                   "actions": ["stage", "send", "retry", "reconcile"]},
         })
-        self.engine = DeliveryEngine(os.path.join(directory, "delivery"), policy, crash_at=None)
+        self.halt_file = halt_file
+        self.engine = DeliveryEngine(os.path.join(directory, "delivery"), policy, crash_at=None, halt_file=halt_file)
         if not os.path.exists(self.state_path):
             self._save({"outbox_cursor": 0, "inbox_cursor": 0, "next_seq": 1, "items": [], "inbox": {}})
 
@@ -336,6 +342,9 @@ class SimulatedEndpointAdapter:
 
     def sync(self):
         """Resume queued items in sequence order. Unknown outcomes are reconciled first."""
+        if is_halted(local_dir=self.dir, halt_file=self.halt_file):
+            self._audit("BLOCKED_BY_HALT", action="sync")
+            raise AdapterHalted("global halt active: endpoint sync blocked")
         state = self._load()
         if not (self.online and self.hub.online):
             self._audit("SYNC_DEFERRED", reason="offline", cursor=state["outbox_cursor"])

@@ -12,6 +12,7 @@ from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
 from . import control_rc1
+from .halt import is_halted
 from .core import IDENTIFIER, transaction
 
 SHA = re.compile(r"[0-9a-f]{40}")
@@ -145,12 +146,18 @@ class Task:
 
 
 class Queue:
-    def __init__(self, path, *, now=time.time, verified_authors=None, verified_budget_window=None):
+    def __init__(self, path, *, now=time.time, verified_authors=None, verified_budget_window=None, halt_file=None):
         self.path = path
         self.now = now
         # Trusted adapter returns the complete principal set for this exact Task.
         self.verified_authors = verified_authors
         self.verified_budget_window = verified_budget_window
+        self.halt_file = halt_file
+
+    def _stopped(self, config):
+        return (config.get("stop") is not False
+                or os.environ.get("ORCHESTRATOR_V1_STOP") == "1"
+                or is_halted(local_dir=os.path.dirname(os.path.abspath(str(self.path))), halt_file=self.halt_file))
 
     def _db(self):
         return transaction(self.path, schema=SCHEMA + control_rc1.SCHEMA)
@@ -286,7 +293,7 @@ class Queue:
         with self._db() as db:
             now = int(self.now())
             self._expire(db, now)
-            if config.get("stop") is not False or os.environ.get("ORCHESTRATOR_V1_STOP") == "1":
+            if self._stopped(config):
                 return {"status": "BLOCKED", "reason": "stopped"}
             if not worker_allowed(config, worker):
                 return {"status": "BLOCKED", "reason": "worker_identity"}
@@ -354,7 +361,7 @@ class Queue:
     def renew(self, task_id, lease, config, *, worker=None):
         with self._db() as db:
             task = self._owned(db, task_id, lease, config, worker)
-            if (config.get("stop") is not False or os.environ.get("ORCHESTRATOR_V1_STOP") == "1"
+            if (self._stopped(config)
                     or not self._authorized(db, task, config)
                     or not self._current(task, config.get("observations", {}))
                     or not self._dependencies_ready(db, task, self._states(db), config)
@@ -430,7 +437,7 @@ class Queue:
     def final_claim(self, config, reviewer):
         if reviewer != "chatgpt":
             raise PermissionError("independent ChatGPT receiver required")
-        if (config.get("stop") is not False or os.environ.get("ORCHESTRATOR_V1_STOP") == "1"
+        if (self._stopped(config)
                 or config.get("final_capacity_confirmed") is not True):
             return {"status": "BLOCKED"}
         with self._db() as db:
@@ -536,7 +543,7 @@ class Queue:
                 if role == "codex":
                     continue
                 reason = "unverified_publisher"
-                if (config.get("stop") is not False or os.environ.get("ORCHESTRATOR_V1_STOP") == "1"
+                if (self._stopped(config)
                         or not self._authorized(db, task, config)
                         or not self._dependencies_ready(db, task, states, config)
                         or not self._current(task, config.get("observations", {}))):
@@ -580,7 +587,7 @@ class Queue:
             row = db.execute("SELECT spec,state FROM v1_task WHERE id=?", (task_id,)).fetchone()
             task = self._task(row[0]) if row else None
             if (not task or row[1] != "READY" or ROLES.get(task.kind) != "integration"
-                    or config.get("stop") is not False or os.environ.get("ORCHESTRATOR_V1_STOP") == "1"
+                    or self._stopped(config)
                     or not self._authorized(db, task, config)
                     or not self._current(task, config.get("observations", {}))
                     or not self._dependencies_ready(db, task, self._states(db), config)):

@@ -44,6 +44,10 @@ class BlindRetryRejected(DeliveryError):
     """A send was requested while the previous outcome is unknown or already settled."""
 
 
+class DeliveryHalted(DeliveryError):
+    """Outbound send or retry blocked because global halt is active."""
+
+
 class IntegrityError(DeliveryError):
     """Stored or received bytes do not match their digest."""
 
@@ -257,7 +261,7 @@ class Policy:
 
 
 class DeliveryEngine:
-    def __init__(self, directory, policy, *, chunk_size=1024, crash_at=None, max_attempts=3):
+    def __init__(self, directory, policy, *, chunk_size=1024, crash_at=None, max_attempts=3, halt_file=None):
         if type(chunk_size) is not int or chunk_size <= 0:
             raise DeliveryError("chunk size must be a positive integer")
         self.dir = directory
@@ -269,6 +273,7 @@ class DeliveryEngine:
         self.store = ContentStore(os.path.join(directory, "objects"))
         self.wal = AppendLog(os.path.join(directory, "wal.jsonl"))
         self.audit_log = AppendLog(os.path.join(directory, "audit.jsonl"))
+        self.halt_file = halt_file
         self._lock_fd = None
 
     # --- locking and crash hook
@@ -537,6 +542,10 @@ class DeliveryEngine:
         try:
             cur = self._load(delivery_id)
             self._authorize(cur, actor, "retry" if retry else "send")
+            from .halt import is_halted
+            if is_halted(local_dir=self.dir, halt_file=self.halt_file):
+                self._audit("BLOCKED_BY_HALT", delivery_id, action="retry" if retry else "send")
+                raise DeliveryHalted("global halt active: outbound delivery blocked")
             state = cur["state"]
             if state in {"UNKNOWN_OUTCOME", "RECONCILING", "SENDING"}:
                 self._audit("BLIND_RETRY_REJECTED", delivery_id, state=state)

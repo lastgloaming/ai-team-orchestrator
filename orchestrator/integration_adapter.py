@@ -154,6 +154,10 @@ class IntegrationAdapter:
 
     def dispatch_mock(self, task_id, publish, *, sender_id, sender_login, resources=None, after_comment_id=None):
         """Sender identity is supplied by a trusted fixture, never by a message body."""
+        import os
+        from .halt import is_halted
+        if is_halted(local_dir=os.path.dirname(os.path.abspath(str(self.path)))):
+            return "BLOCKED"
         if (sender_id != OWNER_ID or sender_login != OWNER_LOGIN or type(after_comment_id) is not int
                 or not 0 <= after_comment_id < 2**63):
             return "BLOCKED"

@@ -14,6 +14,7 @@ import os
 import sqlite3
 
 from .delivery import AppendLog, DeliveryEngine, IntegrityError, atomic_write, canonical
+from .halt import domain_halt_path, read_halt_state, write_halt_state
 from .intake_view import read_intake_ledger
 
 BANNER = "OFFLINE SIMULATION - live transport, publication and billing switches are closed"
@@ -51,22 +52,29 @@ def _read_json(path):
 
 
 class ControlPanel:
-    def __init__(self, directory, *, operators=None, sources=None):
+    def __init__(self, directory, *, operators=None, sources=None, halt_file=None):
         self.dir = directory
         os.makedirs(directory, exist_ok=True)
         self.operators = {k: set(v) for k, v in (operators or {}).items()}
         self.sources = dict(sources or {})
         self.state_path = os.path.join(directory, "panel.json")
+        self.halt_path = domain_halt_path(directory, halt_file=halt_file)
         self.audit_log = AppendLog(os.path.join(directory, "audit.jsonl"))
         if not os.path.exists(self.state_path):
-            atomic_write(self.state_path, canonical({"mode": "RUNNING", "reason": None, "operator": None,
-                                                     "generation": 0}))
+            initial = {"mode": "RUNNING", "reason": None, "operator": None, "generation": 0}
+            write_halt_state(self.state_path, initial)
 
     # --- halt state
     def halt_state(self):
-        state = _read_json(self.state_path)
+        try:
+            state = read_halt_state(self.state_path)
+            shared = read_halt_state(self.halt_path) if os.path.isfile(self.halt_path) else None
+        except (ValueError, OSError):
+            raise PanelError("panel state corrupt") from None
         if not isinstance(state, dict) or state.get("mode") not in MODES:
             raise PanelError("panel state corrupt")
+        if shared is not None and shared.get("generation", -1) > state.get("generation", -1):
+            return shared
         return state
 
     def mode(self):
@@ -121,7 +129,8 @@ class ControlPanel:
             return {"mode": "HALTED", "changed": False}
         state = {"mode": "HALTED", "reason": reason.strip(), "operator": operator,
                  "generation": state["generation"] + 1}
-        atomic_write(self.state_path, canonical(state))
+        write_halt_state(self.state_path, state)
+        write_halt_state(self.halt_path, state)
         self._audit("HALT", operator=operator, reason=reason.strip(), generation=state["generation"])
         return {"mode": "HALTED", "changed": True}
 
@@ -298,8 +307,10 @@ class ControlPanel:
             self._audit("RESUME_BLOCKED", operator=operator, reason="quarantined conflicts present",
                         quarantined=len(check["quarantined"]))
             return {"mode": "HALTED", "status": "PRECHECK_BLOCKED", "precheck": check}
-        atomic_write(self.state_path, canonical({"mode": "RUNNING", "reason": reason.strip(), "operator": operator,
-                                                 "generation": state["generation"] + 1}))
+        resumed = {"mode": "RUNNING", "reason": reason.strip(), "operator": operator,
+                   "generation": state["generation"] + 1}
+        write_halt_state(self.state_path, resumed)
+        write_halt_state(self.halt_path, resumed)
         self._audit("RESUME", operator=operator, reason=reason.strip(),
                     acknowledged_quarantine=len(check["quarantined"]) if acknowledge_anomalies else 0)
         return {"mode": "RUNNING", "status": "RESUMED", "precheck": check}
