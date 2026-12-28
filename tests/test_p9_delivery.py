@@ -59,7 +59,7 @@ class Receiver:
             raise TimeoutError("synthetic reconcile failure")
         item = self.items.get(key)
         if item is None:
-            return {"status": "NOT_FOUND"}
+            return {"status": "NOT_FOUND", "idempotency_key": key}
         env = item["envelope"]
         answer = {"status": "ACKED" if item["acked"] else "RECEIVED", "delivery_id": env["delivery_id"],
                   "payload_hash": env["payload_hash"]}

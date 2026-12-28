@@ -38,7 +38,7 @@ class Receiver:
     def reconcile(self, key):
         env = self.items.get(key)
         if env is None:
-            return {"status": "NOT_FOUND"}
+            return {"status": "NOT_FOUND", "idempotency_key": key}
         return {"status": "ACKED", "delivery_id": env["delivery_id"], "payload_hash": env["payload_hash"]}
 
 

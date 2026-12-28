@@ -566,24 +566,89 @@ class DeliveryEngine:
         finally:
             self._unlock(fd)
 
-    def _apply_send_response(self, delivery_id, response):
-        if isinstance(response, dict) and response.get("status") == "REJECTED":
-            self._set(delivery_id, "FAILED", result={"status": "REJECTED"})
-            self._audit("FAILED", delivery_id, reason="receiver rejected")
-            return {"state": "FAILED", "delivery_id": delivery_id}
-        if isinstance(response, dict) and response.get("status") == "ACKED":
-            try:
-                ack = self._check_ack(self._load(delivery_id), response.get("ack"))
-            except DeliveryError as exc:
-                self._set(delivery_id, "UNKNOWN_OUTCOME")
-                self._audit("ACK_REJECTED", delivery_id, reason=str(exc))
-                return {"state": "UNKNOWN_OUTCOME", "delivery_id": delivery_id}
-            self._set(delivery_id, "ACKED", ack=ack)
-            self._audit("ACK", delivery_id, source="send")
+    def _check_correlation(self, cur, answer, *, require_key=False, require_payload=False):
+        if not isinstance(answer, dict):
+            raise DeliveryError("response must be an object")
+        if require_key:
+            if answer.get("idempotency_key") != cur["idempotency_key"]:
+                raise DeliveryError("response idempotency_key missing or mismatched")
+        elif "idempotency_key" in answer and answer.get("idempotency_key") != cur["idempotency_key"]:
+            raise DeliveryError("response idempotency_key mismatch")
+        if require_payload:
+            if answer.get("delivery_id") != cur["delivery_id"] or answer.get("payload_hash") != cur["payload_hash"]:
+                raise Conflict("response payload or delivery_id mismatch")
+        else:
+            if "delivery_id" in answer and answer.get("delivery_id") != cur["delivery_id"]:
+                raise DeliveryError("response delivery_id mismatch")
+            if "payload_hash" in answer and answer.get("payload_hash") != cur["payload_hash"]:
+                raise DeliveryError("response payload_hash mismatch")
+            if "payload_sha256" in answer and answer.get("payload_sha256") != cur["payload_hash"]:
+                raise DeliveryError("response payload_sha256 mismatch")
+        if "attempt" in answer and (type(answer["attempt"]) is not int or answer["attempt"] != cur["attempts"]):
+            raise DeliveryError("response attempt does not match current attempt")
+        if "recipient" in answer and answer.get("recipient") != cur["recipient"]:
+            raise DeliveryError("response recipient mismatch")
+        if "scope" in answer and answer.get("scope") != cur["scope"]:
+            raise DeliveryError("response scope mismatch")
+
+    def _apply_receipt(self, cur, *, outer_status, ack, source, require_ack=False, remote=None):
+        """Unified validation and transition for sync send, async ACK, and reconcile."""
+        delivery_id = cur["delivery_id"]
+        if cur["state"] in TERMINAL:
+            self._audit("ACK_REJECTED", delivery_id, source=source, state=cur["state"], reason="terminal state immutable")
+            raise DeliveryError("terminal state cannot be overwritten: " + cur["state"])
+        checked = None
+        if ack is not None or require_ack:
+            checked = self._check_ack(cur, ack)
+        if outer_status in {"ACKED", "RECEIVED"}:
+            if checked is not None and checked["status"] != "ACKED":
+                self._audit("CONFLICT", delivery_id, source=source,
+                            reason=f"outer {outer_status} contradicts inner {checked['status']}")
+                self._audit("ACK_REJECTED", delivery_id, source=source, reason="contradictory inner ACK status")
+                self._set(delivery_id, "UNKNOWN_OUTCOME", retry_allowed=False)
+                out = {"state": "UNKNOWN_OUTCOME", "delivery_id": delivery_id}
+                if remote is not None:
+                    out["remote"] = "UNCONFIRMED"
+                return out
+            self._set(delivery_id, "ACKED", ack=checked, retry_allowed=False)
+            if source == "reconcile":
+                self._audit("RECONCILED", delivery_id, remote=remote)
+                return {"state": "ACKED", "remote": remote, "delivery_id": delivery_id}
+            self._audit("ACK", delivery_id, source=source)
             return {"state": "ACKED", "delivery_id": delivery_id}
-        self._set(delivery_id, "UNKNOWN_OUTCOME")
-        self._audit("UNKNOWN_OUTCOME", delivery_id, reason="unrecognized transport response")
-        return {"state": "UNKNOWN_OUTCOME", "delivery_id": delivery_id}
+        if outer_status == "REJECTED":
+            if checked is not None and checked["status"] != "REJECTED":
+                self._audit("CONFLICT", delivery_id, source=source,
+                            reason=f"outer REJECTED contradicts inner {checked['status']}")
+                self._audit("ACK_REJECTED", delivery_id, source=source, reason="contradictory inner ACK status")
+                self._set(delivery_id, "UNKNOWN_OUTCOME", retry_allowed=False)
+                out = {"state": "UNKNOWN_OUTCOME", "delivery_id": delivery_id}
+                if remote is not None:
+                    out["remote"] = "UNCONFIRMED"
+                return out
+            self._set(delivery_id, "FAILED", ack=checked, result={"status": "REJECTED"}, retry_allowed=False)
+            self._audit("FAILED", delivery_id, source=source, reason="receiver rejected")
+            out = {"state": "FAILED", "delivery_id": delivery_id}
+            if remote is not None:
+                out["remote"] = remote
+            return out
+        raise DeliveryError("unsupported outer receipt status")
+
+    def _apply_send_response(self, delivery_id, response):
+        cur = self._load(delivery_id)
+        if not isinstance(response, dict) or response.get("status") not in {"ACKED", "REJECTED"}:
+            self._set(delivery_id, "UNKNOWN_OUTCOME", retry_allowed=False)
+            self._audit("UNKNOWN_OUTCOME", delivery_id, reason="unrecognized transport response")
+            return {"state": "UNKNOWN_OUTCOME", "delivery_id": delivery_id}
+        outer = response["status"]
+        try:
+            self._check_correlation(cur, response)
+            return self._apply_receipt(cur, outer_status=outer, ack=response.get("ack"), source="send",
+                                       require_ack=(outer == "ACKED"))
+        except DeliveryError as exc:
+            self._set(delivery_id, "UNKNOWN_OUTCOME", retry_allowed=False)
+            self._audit("ACK_REJECTED", delivery_id, source="send", reason=str(exc))
+            return {"state": "UNKNOWN_OUTCOME", "delivery_id": delivery_id}
 
     def _check_binding(self, cur, receipt):
         if not isinstance(receipt, dict):
@@ -609,33 +674,47 @@ class DeliveryEngine:
             if cur["state"] != "UNKNOWN_OUTCOME":
                 self._audit("RECONCILE_REJECTED", delivery_id, state=cur["state"])
                 raise DeliveryError("reconcile applies only to UNKNOWN_OUTCOME")
-            self._set(delivery_id, "RECONCILING")
+            self._set(delivery_id, "RECONCILING", retry_allowed=False)
             self._audit("RECONCILE_START", delivery_id, idempotency_key=cur["idempotency_key"])
             self._crash("during_reconcile")
             try:
                 answer = receiver.reconcile(cur["idempotency_key"])
             except Exception as exc:
-                self._set(delivery_id, "UNKNOWN_OUTCOME")
+                self._set(delivery_id, "UNKNOWN_OUTCOME", retry_allowed=False)
                 self._audit("RECONCILE_UNCONFIRMED", delivery_id, error=exc.__class__.__name__)
                 return {"state": "UNKNOWN_OUTCOME", "remote": "UNCONFIRMED", "delivery_id": delivery_id}
             status = answer.get("status") if isinstance(answer, dict) else None
-            if status in REMOTE_FOUND:
-                if answer.get("payload_hash") != cur["payload_hash"] or answer.get("delivery_id") != cur["delivery_id"]:
-                    self._set(delivery_id, "DEAD_LETTER")
+            if status in REMOTE_FOUND or status == "REJECTED":
+                try:
+                    self._check_correlation(cur, answer, require_payload=True)
+                except Conflict:
+                    self._set(delivery_id, "DEAD_LETTER", retry_allowed=False)
                     self._audit("CONFLICT", delivery_id, reason="receiver holds a different payload for this key")
                     return {"state": "DEAD_LETTER", "remote": status, "delivery_id": delivery_id}
-                ack = None
-                if status == "ACKED" and answer.get("ack") is not None:
-                    try:
-                        ack = self._check_ack(cur, answer.get("ack"))
-                    except DeliveryError as exc:
-                        self._set(delivery_id, "UNKNOWN_OUTCOME")
-                        self._audit("ACK_REJECTED", delivery_id, reason=str(exc))
-                        return {"state": "UNKNOWN_OUTCOME", "remote": "UNCONFIRMED", "delivery_id": delivery_id}
-                self._set(delivery_id, "ACKED", ack=ack, retry_allowed=False)
-                self._audit("RECONCILED", delivery_id, remote=status)
-                return {"state": "ACKED", "remote": status, "delivery_id": delivery_id}
+                except DeliveryError as exc:
+                    self._set(delivery_id, "UNKNOWN_OUTCOME", retry_allowed=False)
+                    self._audit("RECONCILE_UNCONFIRMED", delivery_id, reason=str(exc))
+                    return {"state": "UNKNOWN_OUTCOME", "remote": "UNCONFIRMED", "delivery_id": delivery_id}
+                if status in REMOTE_FOUND and answer.get("conflict"):
+                    self._set(delivery_id, "UNKNOWN_OUTCOME", retry_allowed=False)
+                    self._audit("CONFLICT", delivery_id, source="reconcile",
+                                reason=f"outer {status} contradicts conflict {answer.get('conflict')}")
+                    return {"state": "UNKNOWN_OUTCOME", "remote": "UNCONFIRMED", "delivery_id": delivery_id}
+                try:
+                    return self._apply_receipt(cur, outer_status=status, ack=answer.get("ack"),
+                                               source="reconcile", require_ack=False, remote=status)
+                except DeliveryError as exc:
+                    self._set(delivery_id, "UNKNOWN_OUTCOME", retry_allowed=False)
+                    self._audit("ACK_REJECTED", delivery_id, source="reconcile", reason=str(exc))
+                    return {"state": "UNKNOWN_OUTCOME", "remote": "UNCONFIRMED", "delivery_id": delivery_id}
             if status == "NOT_FOUND":
+                try:
+                    self._check_correlation(cur, answer, require_key=True)
+                except DeliveryError as exc:
+                    self._set(delivery_id, "UNKNOWN_OUTCOME", retry_allowed=False)
+                    self._audit("CONFLICT", delivery_id, source="reconcile", reason=str(exc))
+                    self._audit("RECONCILE_UNCONFIRMED", delivery_id, reason=str(exc))
+                    return {"state": "UNKNOWN_OUTCOME", "remote": "UNCONFIRMED", "delivery_id": delivery_id}
                 if cur["attempts"] >= self.max_attempts:
                     self._set(delivery_id, "DEAD_LETTER", retry_allowed=False)
                     self._audit("DEAD_LETTER", delivery_id, reason="attempt limit reached")
@@ -643,7 +722,7 @@ class DeliveryEngine:
                 self._set(delivery_id, "STAGED", retry_allowed=True)
                 self._audit("RECONCILED", delivery_id, remote="NOT_FOUND")
                 return {"state": "STAGED", "remote": "NOT_FOUND", "delivery_id": delivery_id}
-            self._set(delivery_id, "UNKNOWN_OUTCOME")
+            self._set(delivery_id, "UNKNOWN_OUTCOME", retry_allowed=False)
             self._audit("RECONCILE_UNCONFIRMED", delivery_id, remote=str(status))
             return {"state": "UNKNOWN_OUTCOME", "remote": "UNCONFIRMED", "delivery_id": delivery_id}
         finally:
@@ -654,11 +733,9 @@ class DeliveryEngine:
         try:
             cur = self._load(delivery_id)
             self._authorize_receipt(cur, actor, "ack")
-            if cur["state"] == "ACKED" and cur["ack"] is not None:
-                checked = self._check_ack(cur, ack)
-                if checked == cur["ack"]:
-                    self._audit("DUPLICATE", delivery_id, action="ack")
-                    return {"state": "ACKED", "delivery_id": delivery_id}
+            if cur["state"] in TERMINAL:
+                self._audit("ACK_REJECTED", delivery_id, state=cur["state"], reason="terminal state immutable")
+                raise DeliveryError("ACK not expected in terminal state " + cur["state"])
             if cur["state"] not in {"SENDING", "UNKNOWN_OUTCOME", "RECONCILING", "ACKED"}:
                 self._audit("ACK_REJECTED", delivery_id, state=cur["state"])
                 raise DeliveryError("ACK not expected in state " + cur["state"])
@@ -667,13 +744,20 @@ class DeliveryEngine:
             except DeliveryError as exc:
                 self._audit("ACK_REJECTED", delivery_id, reason=str(exc))
                 raise
-            if checked["status"] == "REJECTED":
-                self._set(delivery_id, "FAILED", ack=checked)
-                self._audit("FAILED", delivery_id, reason="ACK rejected")
-                return {"state": "FAILED", "delivery_id": delivery_id}
-            self._set(delivery_id, "ACKED", ack=checked)
-            self._audit("ACK", delivery_id, source="receipt")
-            return {"state": "ACKED", "delivery_id": delivery_id}
+            if cur["state"] == "ACKED":
+                if cur["ack"] is not None:
+                    if checked == cur["ack"]:
+                        self._audit("DUPLICATE", delivery_id, action="ack")
+                        return {"state": "ACKED", "delivery_id": delivery_id}
+                    self._audit("CONFLICT", delivery_id, source="receipt", reason="conflicting ACK for ACKED delivery")
+                    self._audit("ACK_REJECTED", delivery_id, reason="conflicting ACK")
+                    raise DeliveryError("conflicting ACK for already ACKED delivery")
+                if checked["status"] != "ACKED":
+                    self._audit("CONFLICT", delivery_id, source="receipt",
+                                reason="rejected ACK conflicts with ACKED delivery")
+                    self._audit("ACK_REJECTED", delivery_id, reason="conflicting ACK")
+                    raise DeliveryError("conflicting ACK for already ACKED delivery")
+            return self._apply_receipt(cur, outer_status=checked["status"], ack=checked, source="receipt")
         finally:
             self._unlock(fd)
 

@@ -116,30 +116,33 @@ class SimulatedHub:
         if prior is not None:
             if prior["payload_hash"] != envelope["payload_hash"] or prior["delivery_id"] != envelope["delivery_id"]:
                 return {"status": "REJECTED", "reason": "CONFLICT_KEY"}
-            return self._ack(envelope)
+            return json.loads(json.dumps(prior["response"]))
         resource = command["resource"]
         current = self.resources.get(resource, {"revision": 0, "etag": None})
         expected = command["expected_revision"]
         if expected != current["revision"]:
             reason = "VERSION_FORK" if expected < current["revision"] else "OUT_OF_ORDER"
+            response = {"status": "REJECTED", "reason": reason}
             self.keys[key] = {"payload_hash": envelope["payload_hash"], "delivery_id": envelope["delivery_id"],
-                              "conflict": reason}
-            return {"status": "REJECTED", "reason": reason}
+                              "conflict": reason, "response": response}
+            return dict(response)
         if command.get("expected_etag") is not None and command.get("expected_etag") != current["etag"]:
+            response = {"status": "REJECTED", "reason": "ETAG_MISMATCH"}
             self.keys[key] = {"payload_hash": envelope["payload_hash"], "delivery_id": envelope["delivery_id"],
-                              "conflict": "ETAG_MISMATCH"}
-            return {"status": "REJECTED", "reason": "ETAG_MISMATCH"}
+                              "conflict": "ETAG_MISMATCH", "response": response}
+            return dict(response)
         payload = command["payload"]
         revision = current["revision"] + 1
         etag = sha256(canonical({"resource": resource, "revision": revision, "payload": payload}))
         self.resources[resource] = {"revision": revision, "etag": etag, "payload": payload,
                                     "endpoint_id": command["endpoint_id"]}
+        response = self._ack(envelope)
         self.keys[key] = {"payload_hash": envelope["payload_hash"], "delivery_id": envelope["delivery_id"],
-                          "conflict": None, "revision": revision}
+                          "conflict": None, "revision": revision, "response": response}
         self.applied.append(key)
         if self.fault == "drop_after_apply":
             raise TimeoutError("simulated disconnect after apply")
-        return self._ack(envelope)
+        return json.loads(json.dumps(response))
 
     def _ack(self, envelope):
         return {"status": "ACKED", "ack": {
@@ -152,11 +155,12 @@ class SimulatedHub:
             raise ConnectionError("simulated offline")
         item = self.keys.get(key)
         if item is None:
-            return {"status": "NOT_FOUND"}
+            return {"status": "NOT_FOUND", "idempotency_key": key}
         if item.get("conflict"):
-            return {"status": "RECEIVED", "delivery_id": item["delivery_id"], "payload_hash": item["payload_hash"],
-                    "conflict": item["conflict"]}
-        return {"status": "ACKED", "delivery_id": item["delivery_id"], "payload_hash": item["payload_hash"]}
+            return {"status": "REJECTED", "idempotency_key": key, "delivery_id": item["delivery_id"],
+                    "payload_hash": item["payload_hash"], "conflict": item["conflict"], "reason": item["conflict"]}
+        return {"status": "ACKED", "idempotency_key": key, "delivery_id": item["delivery_id"],
+                "payload_hash": item["payload_hash"], "ack": json.loads(json.dumps(item["response"]["ack"]))}
 
     def conflict_for(self, key):
         item = self.keys.get(key)
