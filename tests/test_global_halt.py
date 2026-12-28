@@ -133,8 +133,7 @@ class GlobalHaltTests(unittest.TestCase):
             "from orchestrator.delivery import DeliveryEngine, DeliveryHalted; "
             f"rules = {RULES!r}; "
             f"eng = DeliveryEngine({engine_dir!r}, rules); "
-            "tx = Mock()
-"
+            "tx = Mock()\n"
             "try:\n"
             "  eng.send('d-x', tx, actor='s')\n"
             "  sys.exit(2)\n"
