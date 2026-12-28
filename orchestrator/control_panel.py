@@ -14,7 +14,7 @@ import os
 import sqlite3
 
 from .delivery import AppendLog, DeliveryEngine, IntegrityError, atomic_write, canonical
-from .halt import domain_halt_path, read_halt_state, write_halt_state
+from .halt import atomic_halt, domain_halt_path, list_in_flight, read_halt_state, register_control_domain, write_halt_state
 from .intake_view import read_intake_ledger
 
 BANNER = "OFFLINE SIMULATION - live transport, publication and billing switches are closed"
@@ -63,6 +63,7 @@ class ControlPanel:
         if not os.path.exists(self.state_path):
             initial = {"mode": "RUNNING", "reason": None, "operator": None, "generation": 0}
             write_halt_state(self.state_path, initial)
+        register_control_domain(os.path.dirname(self.halt_path), halt_file=self.halt_path)
 
     # --- halt state
     def halt_state(self):
@@ -125,14 +126,20 @@ class ControlPanel:
             raise PanelError("halt reason required")
         state = self.halt_state()
         if state["mode"] == "HALTED":
-            self._audit("HALT_DUPLICATE", operator=operator)
-            return {"mode": "HALTED", "changed": False}
+            in_flight = list_in_flight([self.state_path, self.halt_path])
+            self._audit("HALT_DUPLICATE", operator=operator, in_flight_count=len(in_flight))
+            return {"mode": "HALTED", "changed": False, "in_flight_count": len(in_flight), "in_flight": in_flight}
         state = {"mode": "HALTED", "reason": reason.strip(), "operator": operator,
                  "generation": state["generation"] + 1}
-        write_halt_state(self.state_path, state)
-        write_halt_state(self.halt_path, state)
-        self._audit("HALT", operator=operator, reason=reason.strip(), generation=state["generation"])
-        return {"mode": "HALTED", "changed": True}
+        barrier_info = atomic_halt([self.state_path, self.halt_path], state)
+        self._audit("HALT", operator=operator, reason=reason.strip(), generation=state["generation"],
+                    in_flight_count=barrier_info["in_flight_count"], in_flight=barrier_info["in_flight"])
+        return {
+            "mode": "HALTED",
+            "changed": True,
+            "in_flight_count": barrier_info["in_flight_count"],
+            "in_flight": barrier_info["in_flight"],
+        }
 
     # --- sources
     def _delivery_engine(self):

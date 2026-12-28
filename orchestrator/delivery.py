@@ -557,16 +557,35 @@ class DeliveryEngine:
                 self._audit("BLIND_RETRY_REJECTED", delivery_id, state=state, reason="use retry after NOT_FOUND")
                 raise BlindRetryRejected("a previous attempt exists: use retry after reconciliation")
             envelope = self._envelope(cur)
-            attempts = cur["attempts"] + 1
+            prev_attempts = cur["attempts"]
+            prev_retry_allowed = cur["retry_allowed"]
+            attempts = prev_attempts + 1
             self._set(delivery_id, "SENDING", attempts=attempts, retry_allowed=False)
             self._audit("SEND", delivery_id, attempt=attempts, idempotency_key=cur["idempotency_key"])
             self._crash("after_sending")
+            from .halt import HaltedError, outbound_barrier
+            action_name = "retry" if retry else "send"
             try:
-                response = transport.send(envelope)
-            except Exception as exc:  # timeout or disconnect after the send may have happened
-                self._set(delivery_id, "UNKNOWN_OUTCOME")
-                self._audit("TIMEOUT", delivery_id, attempt=attempts, error=exc.__class__.__name__)
-                return {"state": "UNKNOWN_OUTCOME", "delivery_id": delivery_id}
+                with outbound_barrier(local_dir=self.dir, halt_file=self.halt_file,
+                                      action=action_name, target=delivery_id) as lease:
+                    try:
+                        response = transport.send(envelope)
+                    except Exception as exc:  # timeout or disconnect after the send may have happened
+                        self._set(delivery_id, "UNKNOWN_OUTCOME")
+                        self._audit("TIMEOUT", delivery_id, attempt=attempts, error=exc.__class__.__name__)
+                        response = None
+                        timeout_result = {"state": "UNKNOWN_OUTCOME", "delivery_id": delivery_id}
+                    else:
+                        timeout_result = None
+            except HaltedError:
+                self._set(delivery_id, "STAGED", attempts=prev_attempts, retry_allowed=prev_retry_allowed)
+                self._audit("BLOCKED_BY_HALT", delivery_id, action=action_name, phase="pre_transport_barrier")
+                raise DeliveryHalted("global halt active: outbound delivery blocked") from None
+            if lease.halted_during_call:
+                self._audit("IN_FLIGHT_AT_HALT", delivery_id, attempt=attempts, action=action_name,
+                            outcome="TIMEOUT" if timeout_result is not None else "COMPLETED")
+            if timeout_result is not None:
+                return timeout_result
             self._crash("after_transport")
             return self._apply_send_response(delivery_id, response)
         finally:

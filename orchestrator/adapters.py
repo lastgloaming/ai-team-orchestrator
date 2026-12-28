@@ -354,6 +354,9 @@ class SimulatedEndpointAdapter:
         for item in items:
             if item["seq"] <= state["outbox_cursor"] or item["status"] in {"ACKED", "QUARANTINED"}:
                 continue
+            if is_halted(local_dir=self.dir, halt_file=self.halt_file):
+                self._audit("BLOCKED_BY_HALT", action="sync", seq=item["seq"])
+                raise AdapterHalted("global halt active: endpoint sync blocked")
             if item["seq"] != state["outbox_cursor"] + 1 and item["status"] == "QUEUED":
                 # Earlier sequence numbers must be settled first; quarantined or acked ones are settled.
                 earlier = [i for i in items if state["outbox_cursor"] < i["seq"] < item["seq"]

@@ -12,7 +12,7 @@ from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
 from . import control_rc1
-from .halt import is_halted
+from .halt import HaltedError, is_halted, outbound_barrier
 from .core import IDENTIFIER, transaction
 
 SHA = re.compile(r"[0-9a-f]{40}")
@@ -289,7 +289,18 @@ class Queue:
             return None
         return reviewer not in authors
 
+    def _barrier(self, action, target=None):
+        return outbound_barrier(local_dir=os.path.dirname(os.path.abspath(str(self.path))),
+                                halt_file=self.halt_file, action=action, target=target)
+
     def claim(self, config, *, worker=None):
+        try:
+            with self._barrier("v1_claim", target=worker):
+                return self._claim_inner(config, worker=worker)
+        except HaltedError:
+            return {"status": "BLOCKED", "reason": "stopped"}
+
+    def _claim_inner(self, config, *, worker=None):
         with self._db() as db:
             now = int(self.now())
             self._expire(db, now)
@@ -359,6 +370,13 @@ class Queue:
         return self._task(row[0])
 
     def renew(self, task_id, lease, config, *, worker=None):
+        try:
+            with self._barrier("v1_renew", target=task_id):
+                return self._renew_inner(task_id, lease, config, worker=worker)
+        except HaltedError:
+            return {"status": "BLOCKED"}
+
+    def _renew_inner(self, task_id, lease, config, *, worker=None):
         with self._db() as db:
             task = self._owned(db, task_id, lease, config, worker)
             if (self._stopped(config)
@@ -437,6 +455,13 @@ class Queue:
     def final_claim(self, config, reviewer):
         if reviewer != "chatgpt":
             raise PermissionError("independent ChatGPT receiver required")
+        try:
+            with self._barrier("v1_final_claim", target=reviewer):
+                return self._final_claim_inner(config, reviewer)
+        except HaltedError:
+            return {"status": "BLOCKED"}
+
+    def _final_claim_inner(self, config, reviewer):
         if (self._stopped(config)
                 or config.get("final_capacity_confirmed") is not True):
             return {"status": "BLOCKED"}
@@ -580,6 +605,13 @@ class Queue:
             return {"status": "BLOCKED", "association": "RECORDED", "execution": "UNVERIFIED"}
 
     def stage_rc1(self, config, task_id):
+        try:
+            with self._barrier("v1_stage_rc1", target=task_id):
+                return self._stage_rc1_inner(config, task_id)
+        except HaltedError:
+            return {"status": "BLOCKED", "reason": "prerequisites"}
+
+    def _stage_rc1_inner(self, config, task_id):
         repository_id = config.get("control_rc1_repository_id")
         if type(repository_id) is not int or not 0 < repository_id < 2**63:
             return {"status": "BLOCKED", "reason": "unverified_control_repository"}

@@ -181,8 +181,23 @@ class IntegrationAdapter:
             body = render(task_id, action, target, ref)
             db.execute("INSERT INTO integration_delivery_floor VALUES (?,?)", (task_id, after_comment_id))
             db.execute("UPDATE integration_tasks SET state='SENDING' WHERE id=?", (task_id,))
+        from .halt import HaltedError, outbound_barrier
         try:
-            comment = publish(body)
+            with outbound_barrier(local_dir=os.path.dirname(os.path.abspath(str(self.path))),
+                                  action="dispatch_mock", target=task_id):
+                comment = publish(body)
+        except HaltedError:
+            with transaction(self.path, schema=SCHEMA) as db:
+                db.execute("DELETE FROM integration_delivery_floor WHERE task_id=?", (task_id,))
+                db.execute("UPDATE integration_tasks SET state='QUEUED' WHERE id=? AND state='SENDING'",
+                           (task_id,))
+            return "BLOCKED"
+        except Exception:
+            with transaction(self.path, schema=SCHEMA) as db:
+                db.execute("UPDATE integration_tasks SET state='UNCONFIRMED' WHERE id=? AND state='SENDING'",
+                           (task_id,))
+            return self.status(task_id)
+        try:
             if not self._outbound_matches(comment, body, after_comment_id):
                 raise ValueError("send confirmation does not match control channel")
             self._record_publications(task_id, [comment], direct=True)
