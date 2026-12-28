@@ -32,3 +32,7 @@ python3.12 -B -m unittest discover -s tests -v
 ## P11 控制面板
 
 任务、回执、异常、停机与恢复的离线控制面板见 [P11 说明](docs/P11_CONTROL_PANEL.md)。该实现只使用合成数据和模拟传输，真实传输、发布和收费开关保持关闭。
+
+## P12 打包、升级回退与运维
+
+离线安装校验、升级与回退、控制面板巡检、停机恢复，以及待授权实测清单见 [P12 运维说明](docs/P12_OPERATIONS_AND_CHECKLIST.md)。模拟通过不可报上线。
