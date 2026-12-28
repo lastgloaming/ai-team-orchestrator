@@ -2,9 +2,11 @@
 
 Standard library only. Operates on a local state directory. It opens no network
 connection and does not change any live transport, publication or billing switch.
-Snapshots record the exact size and SHA-256 of every file. A rollback restores only a
-snapshot whose manifest and files verify; otherwise it is refused and current state is
-left untouched.
+Snapshots record the exact size and SHA-256 of every file and directory layout.
+Restore rebuilds and verifies the full snapshot in an independent staging directory
+before switching state, with a persisted journal so interrupted restores finish
+cleanly on restart. A rollback restores only a snapshot whose manifest and files
+verify; otherwise it is refused and current state is left untouched.
 """
 from __future__ import annotations
 
@@ -19,8 +21,12 @@ from .delivery import AppendLog, atomic_write, canonical
 
 VERSION_FILE = "VERSION"
 MANIFEST = "snapshot_manifest.json"
+RESTORE_JOURNAL = ".restore_journal.json"
+RESTORE_STAGING = ".restore_staging"
 SNAPSHOT_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
-EXCLUDED_DIRS = {"snapshots"}
+EXCLUDED_DIRS = {"snapshots", RESTORE_STAGING}
+EXCLUDED_FILES = {"upgrade_audit.jsonl", "upgrade_audit.jsonl.tmp",
+                  RESTORE_JOURNAL, RESTORE_JOURNAL + ".tmp"}
 
 
 class UpgradeError(Exception):
@@ -29,6 +35,10 @@ class UpgradeError(Exception):
 
 class SnapshotInvalid(UpgradeError):
     """Snapshot missing or tampered. Rollback refused."""
+
+
+class RestoreInterrupted(Exception):
+    """Test hook: simulated process death during restore."""
 
 
 def _sha256_file(path):
@@ -52,12 +62,39 @@ def _fsync_dir(path):
         os.close(fd)
 
 
+def _remove_entry(path):
+    info = os.lstat(path)
+    if stat.S_ISDIR(info.st_mode) and not stat.S_ISLNK(info.st_mode):
+        def _chmod_retry(func, target, _exc):
+            parent = os.path.dirname(target)
+            if os.path.exists(parent):
+                os.chmod(parent, os.stat(parent).st_mode | 0o700)
+            if os.path.exists(target) and not os.path.islink(target):
+                os.chmod(target, os.stat(target).st_mode | 0o700)
+            func(target)
+        shutil.rmtree(path, onexc=_chmod_retry)
+    else:
+        os.unlink(path)
+
+
 class StateManager:
-    def __init__(self, state_dir):
+    def __init__(self, state_dir, *, crash_at=None, auto_recover=True):
         self.state = os.path.abspath(state_dir)
         os.makedirs(self.state, exist_ok=True)
         self.snapshots = os.path.join(self.state, "snapshots")
+        self.journal_path = os.path.join(self.state, RESTORE_JOURNAL)
+        self.staging_dir = os.path.join(self.state, RESTORE_STAGING)
         self.audit_log = AppendLog(os.path.join(self.state, "upgrade_audit.jsonl"))
+        self.crash_at = crash_at
+        if auto_recover and (self.has_pending_restore() or os.path.exists(self.staging_dir)):
+            self.recover()
+
+    def _crash(self, point):
+        if self.crash_at == point:
+            raise RestoreInterrupted(point)
+
+    def has_pending_restore(self):
+        return os.path.isfile(self.journal_path)
 
     # --- version
     def version(self):
@@ -78,17 +115,29 @@ class StateManager:
     # --- inventory
     def _files(self, root):
         found = []
+        is_state = os.path.abspath(root) == self.state
         for base, dirs, files in os.walk(root):
-            dirs[:] = sorted(d for d in dirs if not (base == root and d in EXCLUDED_DIRS))
+            dirs[:] = sorted(d for d in dirs if not (is_state and base == root and d in EXCLUDED_DIRS))
             for name in sorted(files):
-                path = os.path.join(base, name)
-                rel = os.path.relpath(path, root)
-                if rel == "upgrade_audit.jsonl" and root == self.state:
+                if is_state and base == root and name in EXCLUDED_FILES:
                     continue
+                path = os.path.join(base, name)
                 if not stat.S_ISREG(os.lstat(path).st_mode):
                     raise UpgradeError("state contains a non-regular file")
-                found.append(rel)
+                found.append(os.path.relpath(path, root))
         return found
+
+    def _dirs(self, root):
+        found = []
+        is_state = os.path.abspath(root) == self.state
+        for base, dirs, _ in os.walk(root):
+            dirs[:] = sorted(d for d in dirs if not (is_state and base == root and d in EXCLUDED_DIRS))
+            for name in dirs:
+                path = os.path.join(base, name)
+                if os.path.islink(path):
+                    raise UpgradeError("state contains a symlink directory")
+                found.append(os.path.relpath(path, root))
+        return sorted(found)
 
     def inventory(self, root=None):
         root = root or self.state
@@ -107,17 +156,21 @@ class StateManager:
             raise UpgradeError("snapshot id already exists")
         staging = target + ".partial"
         if os.path.exists(staging):
-            shutil.rmtree(staging)
-        os.makedirs(os.path.join(staging, "files"))
+            _remove_entry(staging)
+        files_root = os.path.join(staging, "files")
+        os.makedirs(files_root)
+        dirs = self._dirs(self.state)
+        for rel_dir in dirs:
+            os.makedirs(os.path.join(files_root, rel_dir), exist_ok=True)
         entries = self.inventory()
         for entry in entries:
             src = os.path.join(self.state, entry["path"])
-            dst = os.path.join(staging, "files", entry["path"])
+            dst = os.path.join(files_root, entry["path"])
             os.makedirs(os.path.dirname(dst), exist_ok=True)
             with open(src, "rb") as fh:
                 data = fh.read()
             atomic_write(dst, data)
-        manifest = {"snapshot_id": snapshot_id, "version": self.version(), "files": entries}
+        manifest = {"snapshot_id": snapshot_id, "version": self.version(), "files": entries, "dirs": dirs}
         manifest["manifest_sha256"] = hashlib.sha256(canonical(manifest)).hexdigest()
         atomic_write(os.path.join(staging, MANIFEST), canonical(manifest))
         os.replace(staging, target)
@@ -146,7 +199,7 @@ class StateManager:
         listed = set()
         for entry in manifest["files"]:
             rel = entry.get("path") if isinstance(entry, dict) else None
-            if (not isinstance(rel, str) or rel.startswith("/") or ".." in rel.split("/")
+            if (not isinstance(rel, str) or not rel or rel.startswith("/") or ".." in rel.split("/")
                     or type(entry.get("size")) is not int or not isinstance(entry.get("sha256"), str)):
                 raise SnapshotInvalid("snapshot manifest entry invalid")
             path = os.path.join(target, "files", rel)
@@ -160,29 +213,116 @@ class StateManager:
         present = set(self._files(files_root)) if os.path.isdir(files_root) else set()
         if present != listed:
             raise SnapshotInvalid("snapshot contains unlisted files")
+        if "dirs" in manifest:
+            dirs = manifest["dirs"]
+            if not isinstance(dirs, list) or any(
+                    not isinstance(d, str) or not d or d.startswith("/") or ".." in d.split("/") for d in dirs):
+                raise SnapshotInvalid("snapshot manifest dirs invalid")
+            present_dirs = self._dirs(files_root) if os.path.isdir(files_root) else []
+            if present_dirs != sorted(set(dirs)):
+                raise SnapshotInvalid("snapshot directory layout mismatch")
         manifest["manifest_sha256"] = recorded
         return manifest
 
-    def _restore(self, manifest):
-        source = os.path.join(self.snapshots, manifest["snapshot_id"], "files")
+    def _expected_dirs(self, manifest):
+        if "dirs" in manifest:
+            return sorted(set(manifest["dirs"]))
+        dirs = set()
+        for entry in manifest["files"]:
+            cur = os.path.dirname(entry["path"])
+            while cur:
+                dirs.add(cur)
+                cur = os.path.dirname(cur)
+        return sorted(dirs)
+
+    def _verify_tree(self, root, manifest):
         wanted = {entry["path"]: entry for entry in manifest["files"]}
-        for rel in self._files(self.state):
-            if rel not in wanted:
-                os.remove(os.path.join(self.state, rel))
-        for rel, entry in wanted.items():
-            dst = os.path.join(self.state, rel)
-            os.makedirs(os.path.dirname(dst), exist_ok=True)
-            with open(os.path.join(source, rel), "rb") as fh:
-                atomic_write(dst, fh.read())
-        current = {entry["path"]: entry for entry in self.inventory()}
+        current = {entry["path"]: entry for entry in self.inventory(root)}
         mismatches = sorted(rel for rel in set(current) | set(wanted)
                             if current.get(rel) != wanted.get(rel))
         if mismatches:
-            raise UpgradeError("restore verification failed")
+            raise UpgradeError("restore file verification failed")
+        expected_dirs = self._expected_dirs(manifest)
+        actual_dirs = self._dirs(root)
+        if actual_dirs != expected_dirs:
+            raise UpgradeError("restore directory verification failed")
+        for rel in wanted:
+            path = os.path.join(root, rel)
+            if not stat.S_ISREG(os.lstat(path).st_mode):
+                raise UpgradeError("restored path is not a regular file: " + rel)
+        for rel_dir in expected_dirs:
+            path = os.path.join(root, rel_dir)
+            if not stat.S_ISDIR(os.lstat(path).st_mode) or stat.S_ISLNK(os.lstat(path).st_mode):
+                raise UpgradeError("restored path is not a directory: " + rel_dir)
         return len(wanted)
+
+    def _stage_snapshot(self, manifest):
+        source = os.path.join(self.snapshots, manifest["snapshot_id"], "files")
+        if os.path.exists(self.staging_dir):
+            _remove_entry(self.staging_dir)
+        os.makedirs(self.staging_dir)
+        for rel_dir in self._expected_dirs(manifest):
+            os.makedirs(os.path.join(self.staging_dir, rel_dir), exist_ok=True)
+        for entry in manifest["files"]:
+            rel = entry["path"]
+            dst = os.path.join(self.staging_dir, rel)
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            with open(os.path.join(source, rel), "rb") as fh:
+                atomic_write(dst, fh.read())
+        self._verify_tree(self.staging_dir, manifest)
+        _fsync_dir(self.staging_dir)
+
+    def _restore(self, manifest, *, context=None):
+        self._stage_snapshot(manifest)
+        self._crash("after_stage")
+        journal = {"snapshot_id": manifest["snapshot_id"],
+                   "manifest_sha256": manifest["manifest_sha256"],
+                   "context": context or {}}
+        atomic_write(self.journal_path, canonical(journal))
+        self._crash("after_journal")
+        for name in sorted(os.listdir(self.state)):
+            if name in EXCLUDED_DIRS or name in EXCLUDED_FILES:
+                continue
+            _remove_entry(os.path.join(self.state, name))
+        _fsync_dir(self.state)
+        self._crash("after_clear")
+        staged_names = sorted(os.listdir(self.staging_dir))
+        for index, name in enumerate(staged_names):
+            os.replace(os.path.join(self.staging_dir, name), os.path.join(self.state, name))
+            if index == 0:
+                self._crash("during_switch")
+        _fsync_dir(self.state)
+        restored = self._verify_tree(self.state, manifest)
+        if os.path.exists(self.staging_dir):
+            _remove_entry(self.staging_dir)
+        if os.path.exists(self.journal_path):
+            os.unlink(self.journal_path)
+        _fsync_dir(self.state)
+        return restored
+
+    def recover(self):
+        """Finish any interrupted restore recorded in the restore journal."""
+        if not os.path.isfile(self.journal_path):
+            if os.path.exists(self.staging_dir):
+                _remove_entry(self.staging_dir)
+                _fsync_dir(self.state)
+            return {"status": "NOOP", "version": self.version()}
+        with open(self.journal_path, "rb") as fh:
+            journal = json.loads(fh.read())
+        snapshot_id = journal.get("snapshot_id")
+        manifest = self.verify_snapshot(snapshot_id)
+        if manifest["manifest_sha256"] != journal.get("manifest_sha256"):
+            raise SnapshotInvalid("restore journal manifest digest mismatch")
+        restored = self._restore(manifest, context=journal.get("context"))
+        self.audit_log.append("AUDIT", {"event": "RESTORE_RECOVERED", "snapshot_id": snapshot_id,
+                                        "version": self.version(), "files_verified": restored})
+        return {"status": "RECOVERED", "version": self.version(), "snapshot_id": snapshot_id,
+                "files_verified": restored}
 
     # --- upgrade
     def upgrade(self, target_version, steps, *, snapshot_id=None):
+        if self.has_pending_restore():
+            raise UpgradeError("pending restore recovery required")
         current = self.version()
         if type(target_version) is not int or target_version <= current:
             self.audit_log.append("AUDIT", {"event": "UPGRADE_REJECTED", "from": current, "to": target_version
@@ -202,7 +342,8 @@ class StateManager:
             self.set_version(target_version)
         except Exception as exc:
             verified = self.verify_snapshot(snapshot_id)
-            restored = self._restore(verified)
+            restored = self._restore(verified, context={"kind": "upgrade", "from": current,
+                                                        "error": exc.__class__.__name__})
             self.audit_log.append("AUDIT", {"event": "UPGRADE_ROLLED_BACK", "from": current,
                                             "error": exc.__class__.__name__, "snapshot_id": snapshot_id,
                                             "files_verified": restored})
@@ -214,6 +355,8 @@ class StateManager:
 
     # --- manual rollback
     def rollback(self, snapshot_id, *, operator, reason):
+        if self.has_pending_restore():
+            raise UpgradeError("pending restore recovery required")
         if not isinstance(operator, str) or not operator.strip() or not isinstance(reason, str) or not reason.strip():
             raise UpgradeError("rollback requires an operator and a reason")
         before = self.inventory()
@@ -225,7 +368,8 @@ class StateManager:
                                             "operator": operator.strip(), "reason": str(exc),
                                             "state_unchanged": before == after})
             raise
-        restored = self._restore(manifest)
+        restored = self._restore(manifest, context={"kind": "manual", "operator": operator.strip(),
+                                                    "reason": reason.strip()})
         self.audit_log.append("AUDIT", {"event": "ROLLBACK", "snapshot_id": snapshot_id,
                                         "operator": operator.strip(), "reason": reason.strip(),
                                         "version": self.version(), "files_verified": restored})
