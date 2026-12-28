@@ -20,3 +20,7 @@ python3.12 -B -m unittest discover -s tests -v
 ## P8 整合
 
 只读收件模块与 v1 平台的整合范围，以及只读视图 `orchestrator.intake_view` 的边界，见 [P8 整合说明](docs/P8_INTEGRATION.md)。
+
+## P9 无损投递与恢复
+
+原文与附件的离线无损投递、对账和崩溃恢复见 [P9 说明](docs/P9_DELIVERY.md)。该实现只使用模拟传输，真实传输、发布和收费开关保持关闭。
